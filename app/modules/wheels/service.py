@@ -101,34 +101,63 @@ async def create_set(
 async def update_set(
     db: AsyncSession, *, wheel_set: WheelSet, actor: User, brand: str | None, model: str | None,
     size: str | None, dot_code: str | None, tread_depth_mm: float | None, note: str | None,
+    purchased_at: date | None = None, purchase_odometer_km: int | None = None,
+    photo: tuple[str, str | None, bytes] | None = None,
 ) -> WheelSet:
     """Sezóna se nemění - sada je fyzická věc a přeznačení zimní sady na
     letní by rozbilo historii přezutí. Když je špatně, založí se nová."""
+    if wheel_set.deleted_at is not None:
+        raise WheelError("Tato sada je vyřazená.")
     if tread_depth_mm is not None and not 0 < tread_depth_mm <= 20:
         raise WheelError("Hloubka dezénu musí být mezi 0 a 20 mm.")
+    if purchased_at and purchased_at > date.today():
+        raise WheelError("Datum pořízení nemůže být v budoucnosti.")
+    if purchase_odometer_km is not None and purchase_odometer_km < 0:
+        raise WheelError("Stav tachometru nemůže být záporný.")
 
-    before = {
-        "brand": wheel_set.brand, "model": wheel_set.model, "size": wheel_set.size,
-        "dot_code": wheel_set.dot_code, "tread_depth_mm": wheel_set.tread_depth_mm,
-    }
+    # Fotka se zpracuje jako první: když je neplatná (velikost, typ),
+    # spadne to dřív, než se na sadě cokoliv změní.
+    photo_id = None
+    if photo is not None:
+        filename, content_type, data = photo
+        attachment = await vehicles_service.add_attachment(
+            db, vehicle_id=wheel_set.vehicle_id, kind="wheel_photo", original_filename=filename,
+            content_type=content_type, data=data, actor_id=actor.id, wheel_set_id=wheel_set.id,
+            commit=False,
+        )
+        photo_id = str(attachment.id)
+
+    before = _set_snapshot(wheel_set)
     wheel_set.brand = (brand or "").strip() or None
     wheel_set.model = (model or "").strip() or None
     wheel_set.size = (size or "").strip() or None
     wheel_set.dot_code = (dot_code or "").strip() or None
     wheel_set.tread_depth_mm = tread_depth_mm
     wheel_set.note = (note or "").strip() or None
+    wheel_set.purchased_at = purchased_at
+    wheel_set.purchase_odometer_km = purchase_odometer_km
     await db.flush()
 
+    after = _set_snapshot(wheel_set)
+    if photo_id:
+        after["added_photo_id"] = photo_id
     await log_action(
         db, user_id=actor.id, action="update", module=MODULE, entity_type="wheel_set",
-        entity_id=str(wheel_set.id), before_data=before,
-        after_data={
-            "brand": wheel_set.brand, "model": wheel_set.model, "size": wheel_set.size,
-            "dot_code": wheel_set.dot_code, "tread_depth_mm": tread_depth_mm,
-        },
+        entity_id=str(wheel_set.id), before_data=before, after_data=after,
     )
     await db.commit()
     return await repository.get_set(db, wheel_set.id)
+
+
+def _set_snapshot(wheel_set: WheelSet) -> dict:
+    return {
+        "brand": wheel_set.brand, "model": wheel_set.model, "size": wheel_set.size,
+        "dot_code": wheel_set.dot_code,
+        "tread_depth_mm": float(wheel_set.tread_depth_mm) if wheel_set.tread_depth_mm is not None else None,
+        "purchased_at": wheel_set.purchased_at.isoformat() if wheel_set.purchased_at else None,
+        "purchase_odometer_km": wheel_set.purchase_odometer_km,
+        "note": wheel_set.note,
+    }
 
 
 async def delete_set(db: AsyncSession, *, wheel_set: WheelSet, actor: User) -> None:

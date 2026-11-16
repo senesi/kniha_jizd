@@ -22,6 +22,7 @@ from app.core.templates import render_page
 from app.models.core import User
 from app.models.fleet import WHEEL_SEASONS, Vehicle
 from app.modules.vehicles import repository as vehicles_repository
+from app.modules.vehicles import service as vehicles_service
 from app.modules.wheels import repository, service
 
 wheels_router = APIRouter(tags=["wheels-web"])
@@ -88,6 +89,7 @@ async def _page_context(db: AsyncSession, vehicle: Vehicle, codes: set[str], use
         },
         "can_manage": can_manage_vehicle(codes, vehicle, user),
         "today_iso": date.today().isoformat(),
+        "editing_set_id": None,
         **extra,
     }
 
@@ -238,19 +240,28 @@ async def wheels_remove(
 
 # --- úprava a vyřazení sady --------------------------------------------
 
-@wheels_router.post("/wheel-sets/{wheel_set_id}/edit", dependencies=[Depends(verify_csrf)])
-async def wheel_set_update(
-    request: Request,
-    wheel_set_id: uuid.UUID,
-    user: User = Depends(require_any_permission(MANAGE_ANY, MANAGE_OWN, MANAGE_PRIVATE)),
-    db: AsyncSession = Depends(get_db),
-):
+async def _load_managed_set(db: AsyncSession, wheel_set_id: uuid.UUID, user: User):
+    """Sada + kontrola, že ji uživatel smí spravovat. Skryté vozidlo
+    vrací 404 (viditelnost), cizí vozidlo 403 (správa)."""
     wheel_set = await repository.get_set(db, wheel_set_id)
-    if wheel_set is None:
+    if wheel_set is None or wheel_set.deleted_at is not None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Sada nebyla nalezena.")
     codes = await get_user_permission_codes(db, user.id)
     assert_vehicle_visible(codes, wheel_set.vehicle, user)
     assert_vehicle_manage_access(codes, wheel_set.vehicle, user)
+    return wheel_set, codes
+
+
+@wheels_router.post("/wheel-sets/{wheel_set_id}/edit", dependencies=[Depends(verify_csrf)])
+async def wheel_set_update(
+    request: Request,
+    wheel_set_id: uuid.UUID,
+    photo: UploadFile | None = File(None),
+    user: User = Depends(require_any_permission(MANAGE_ANY, MANAGE_OWN, MANAGE_PRIVATE)),
+    db: AsyncSession = Depends(get_db),
+):
+    wheel_set, codes = await _load_managed_set(db, wheel_set_id, user)
+    vehicle_id = wheel_set.vehicle_id
 
     form = await request.form()
     try:
@@ -259,10 +270,43 @@ async def wheel_set_update(
             brand=_text(form, "brand"), model=_text(form, "model"), size=_text(form, "size"),
             dot_code=_text(form, "dot_code"), tread_depth_mm=_to_float(_text(form, "tread_depth_mm")),
             note=_text(form, "note"),
+            purchased_at=_to_date(_text(form, "purchased_at")),
+            purchase_odometer_km=_to_int(_text(form, "purchase_odometer_km")),
+            photo=await _read_photo(photo),
         )
-    except service.WheelError as error:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(error)) from error
-    return flash.redirect(f"/kniha-jizd/vehicles/{wheel_set.vehicle_id}/wheels", "wheel_set_updated")
+    except (service.WheelError, PhotoTooLarge, UnsupportedPhotoType) as error:
+        # Bez rollbacku: update_set validuje (včetně fotky) dřív, než na
+        # sadě cokoliv změní, a rollback by expiroval i přihlášeného
+        # uživatele, kterého šablona potřebuje.
+        vehicle = await _load_vehicle(db, vehicle_id, user=user, codes=codes)
+        return await render_page(
+            request, "wheels_list.html", user, db, status_code=400,
+            **await _page_context(
+                db, vehicle, codes, user, error=str(error), warnings=[], form={},
+                editing_set_id=wheel_set_id,
+            ),
+        )
+    return flash.redirect(f"/kniha-jizd/vehicles/{vehicle_id}/wheels", "wheel_set_updated")
+
+
+@wheels_router.post(
+    "/wheel-sets/{wheel_set_id}/photos/{attachment_id}/delete", dependencies=[Depends(verify_csrf)],
+)
+async def wheel_set_photo_delete(
+    wheel_set_id: uuid.UUID,
+    attachment_id: uuid.UUID,
+    user: User = Depends(require_any_permission(MANAGE_ANY, MANAGE_OWN, MANAGE_PRIVATE)),
+    db: AsyncSession = Depends(get_db),
+):
+    wheel_set, _codes = await _load_managed_set(db, wheel_set_id, user)
+    attachment = await vehicles_repository.get_attachment(db, attachment_id)
+    # Fotka musí patřit TÉHLE sadě - jinak by šlo přes sadu, kterou
+    # spravuju, smazat cizí přílohu (IDOR).
+    if attachment is None or attachment.wheel_set_id != wheel_set.id or attachment.deleted_at is not None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Fotografie nebyla nalezena.")
+    vehicle_id = wheel_set.vehicle_id
+    await vehicles_service.delete_attachment(db, attachment, user.id)
+    return flash.redirect(f"/kniha-jizd/vehicles/{vehicle_id}/wheels", "photo_deleted")
 
 
 @wheels_router.post("/wheel-sets/{wheel_set_id}/delete", dependencies=[Depends(verify_csrf)])

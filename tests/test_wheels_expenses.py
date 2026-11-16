@@ -644,3 +644,150 @@ async def test_service_record_accepts_pdf_document(logged_in_client, csrf_token)
 
     listing = await logged_in_client.get(f"/kniha-jizd/vehicles/{vehicle_id}/services")
     assert "faktura.pdf" in listing.text
+
+
+# ======================================================================
+# Úprava sady a fotky
+# ======================================================================
+
+async def _set_photos(wheel_set_id):
+    from app.core.db import async_session_factory
+    from app.models.fleet import Attachment
+
+    async with async_session_factory() as db:
+        return list((await db.execute(
+            select(Attachment).where(Attachment.wheel_set_id == wheel_set_id).order_by(Attachment.created_at)
+        )).scalars().all())
+
+
+async def test_edit_wheel_set_with_photo(logged_in_client, csrf_token):
+    vehicle_id = await create_vehicle(logged_in_client, csrf_token, internal_code="W-40", license_plate="1KS 0040")
+    await _add_set(logged_in_client, csrf_token, vehicle_id)
+    wheel_set = (await _sets(vehicle_id))[0]
+
+    response = await logged_in_client.post(
+        f"/kniha-jizd/wheel-sets/{wheel_set.id}/edit",
+        data={
+            "csrf_token": csrf_token, "brand": "Michelin", "model": "Alpin 6", "size": "215/60 R16",
+            "dot_code": "3823", "tread_depth_mm": "6,5", "purchased_at": "2023-10-15",
+            "purchase_odometer_km": "75000", "note": "na discích",
+        },
+        files={"photo": ("kola.jpg", _image_bytes(), "image/jpeg")},
+        follow_redirects=False,
+    )
+    assert response.status_code == 303, response.text
+
+    updated = (await _sets(vehicle_id))[0]
+    assert updated.season == "winter"
+    assert updated.brand == "Michelin"
+    assert updated.size == "215/60 R16"
+    assert float(updated.tread_depth_mm) == 6.5
+    assert updated.purchased_at == date(2023, 10, 15)
+    assert updated.purchase_odometer_km == 75000
+    assert len(await _set_photos(wheel_set.id)) == 1
+    assert await _audit("update", str(wheel_set.id))
+
+    page = await logged_in_client.get(f"/kniha-jizd/vehicles/{vehicle_id}/wheels")
+    assert "Upravit sadu a fotky" in page.text
+
+
+async def test_edit_wheel_set_validation_keeps_data(logged_in_client, csrf_token):
+    vehicle_id = await create_vehicle(logged_in_client, csrf_token, internal_code="W-41", license_plate="1KS 0041")
+    await _add_set(logged_in_client, csrf_token, vehicle_id)
+    wheel_set = (await _sets(vehicle_id))[0]
+
+    response = await logged_in_client.post(
+        f"/kniha-jizd/wheel-sets/{wheel_set.id}/edit",
+        data={"csrf_token": csrf_token, "brand": "Jiná", "tread_depth_mm": "99"},
+        files={"photo": ("kola.jpg", _image_bytes(), "image/jpeg")},
+        follow_redirects=False,
+    )
+    assert response.status_code == 400
+    assert "Hloubka dezénu" in response.text
+    assert (await _sets(vehicle_id))[0].brand == "Continental"
+    assert await _set_photos(wheel_set.id) == []
+
+
+async def test_delete_wheel_set_photo(logged_in_client, csrf_token):
+    vehicle_id = await create_vehicle(logged_in_client, csrf_token, internal_code="W-42", license_plate="1KS 0042")
+    other_id = await create_vehicle(logged_in_client, csrf_token, internal_code="W-43", license_plate="1KS 0043")
+    for target in (vehicle_id, other_id):
+        await logged_in_client.post(
+            f"/kniha-jizd/vehicles/{target}/wheels/sets",
+            data={"csrf_token": csrf_token, "season": "summer"},
+            files={"photo": ("kola.jpg", _image_bytes(), "image/jpeg")},
+        )
+    wheel_set = (await _sets(vehicle_id))[0]
+    other_set = (await _sets(other_id))[0]
+    photo = (await _set_photos(wheel_set.id))[0]
+    other_photo = (await _set_photos(other_set.id))[0]
+
+    # Cizí fotka přes vlastní sadu smazat nejde.
+    foreign = await logged_in_client.post(
+        f"/kniha-jizd/wheel-sets/{wheel_set.id}/photos/{other_photo.id}/delete",
+        data={"csrf_token": csrf_token}, follow_redirects=False,
+    )
+    assert foreign.status_code == 404
+
+    deleted = await logged_in_client.post(
+        f"/kniha-jizd/wheel-sets/{wheel_set.id}/photos/{photo.id}/delete",
+        data={"csrf_token": csrf_token}, follow_redirects=False,
+    )
+    assert deleted.status_code == 303
+    assert (await _set_photos(wheel_set.id))[0].deleted_at is not None
+    assert (await _set_photos(other_set.id))[0].deleted_at is None
+
+
+async def test_responsible_person_edits_own_vehicle_and_wheels(
+    logged_in_client, csrf_token, anon_client, responsible_user,
+):
+    own = await create_vehicle(
+        logged_in_client, csrf_token, internal_code="W-44", license_plate="1KS 0044",
+        responsible_user_id=responsible_user[2],
+    )
+    foreign = await create_vehicle(logged_in_client, csrf_token, internal_code="W-45", license_plate="1KS 0045")
+    await _add_set(logged_in_client, csrf_token, own)
+    await _add_set(logged_in_client, csrf_token, foreign)
+    own_set = (await _sets(own))[0]
+    foreign_set = (await _sets(foreign))[0]
+
+    await login(anon_client, responsible_user)
+    card = await anon_client.get(f"/kniha-jizd/vehicles/{own}")
+    assert f"/kniha-jizd/vehicles/{own}/edit" in card.text
+    assert (await anon_client.get(f"/kniha-jizd/vehicles/{own}/edit")).status_code == 200
+    assert (await anon_client.get(f"/kniha-jizd/vehicles/{foreign}/edit")).status_code == 403
+
+    rc_csrf = extract_csrf_token(card.text)
+    ok = await anon_client.post(
+        f"/kniha-jizd/wheel-sets/{own_set.id}/edit",
+        data={"csrf_token": rc_csrf, "brand": "Nokian"},
+        files={"photo": ("kola.jpg", _image_bytes(), "image/jpeg")},
+        follow_redirects=False,
+    )
+    assert ok.status_code == 303
+    assert (await _sets(own))[0].brand == "Nokian"
+    assert len(await _set_photos(own_set.id)) == 1
+
+    denied = await anon_client.post(
+        f"/kniha-jizd/wheel-sets/{foreign_set.id}/edit",
+        data={"csrf_token": rc_csrf, "brand": "Nokian"}, follow_redirects=False,
+    )
+    assert denied.status_code == 403
+    assert (await _sets(foreign))[0].brand == "Continental"
+
+
+async def test_driver_cannot_edit_wheel_set(logged_in_client, csrf_token, anon_client, basic_user):
+    vehicle_id = await create_vehicle(logged_in_client, csrf_token, internal_code="W-46", license_plate="1KS 0046")
+    await _add_set(logged_in_client, csrf_token, vehicle_id)
+    wheel_set = (await _sets(vehicle_id))[0]
+
+    await login(anon_client, basic_user)
+    page = await anon_client.get(f"/kniha-jizd/vehicles/{vehicle_id}/wheels")
+    assert "Upravit sadu a fotky" not in page.text
+    form = await anon_client.get(f"/kniha-jizd/vehicles/{vehicle_id}/trips/start")
+    driver_csrf = extract_csrf_token(form.text)
+    response = await anon_client.post(
+        f"/kniha-jizd/wheel-sets/{wheel_set.id}/edit",
+        data={"csrf_token": driver_csrf, "brand": "X"}, follow_redirects=False,
+    )
+    assert response.status_code == 403

@@ -23,7 +23,12 @@
       </div>
     </div>
   </div>
-  <a href="/kniha-jizd/vehicles" class="text-sm text-muted hover:text-ink shrink-0 mt-1">Zpět</a>
+  <div class="flex flex-col items-end gap-2 shrink-0 mt-1">
+    <a href="/kniha-jizd/vehicles" class="text-sm text-muted hover:text-ink">Zpět</a>
+    {% if can_manage %}
+    <a href="/kniha-jizd/vehicles/{{ vehicle.id }}/edit" class="text-sm font-semibold text-accent hover:underline">✏️ Upravit</a>
+    {% endif %}
+  </div>
 </div>
 
 {# Kritická závada patří úplně nahoru - dřív než cokoliv jiného. #}
