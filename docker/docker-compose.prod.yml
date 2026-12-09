@@ -17,6 +17,7 @@ services:
     image: postgres:17
     container_name: kniha-jizd-postgres
     restart: unless-stopped
+    mem_limit: 384m
     # Bez `ports:` - databáze je dostupná jen uvnitř téhle sítě, nikdy
     # z hostu a už vůbec ne zvenčí.
     env_file:
@@ -42,6 +43,7 @@ services:
     image: kniha-jizd-app:latest
     container_name: kniha-jizd-app
     restart: unless-stopped
+    mem_limit: 768m
     # Jen na loopback. Ven vede pouze nginx na hostu, který sem proxuje
     # /kniha-jizd/ - aplikace ani databáze nesmí být vidět přímo
     # z internetu (zadání 3).
